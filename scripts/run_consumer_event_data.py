@@ -56,7 +56,6 @@ def query_baostock(codes: List[str], adjustflag: str) -> Tuple[pd.DataFrame, dic
 
 def query_yahoo(tickers: List[str]) -> Tuple[pd.DataFrame, dict]:
     errors = []
-    # yfinance treats end as exclusive.
     end_exclusive = (pd.Timestamp(ced.END_DATE) + pd.Timedelta(days=1)).date().isoformat()
     for ticker in tickers:
         try:
@@ -118,7 +117,7 @@ def fetch_index(index_name: str):
     if index_name == "CSI2000":
         return query_yahoo(["932000.SS"])
     if index_name == "CONSUMER":
-        return query_yahoo(["000932.SS"])
+        return query_yahoo(["399396.SZ"])
     raise ValueError(index_name)
 
 

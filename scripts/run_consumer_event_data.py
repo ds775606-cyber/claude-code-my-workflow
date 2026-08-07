@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import importlib.util
 import sys
 from pathlib import Path
 from typing import List, Tuple
@@ -7,10 +8,124 @@ from typing import List, Tuple
 import pandas as pd
 import requests
 
-sys.path.insert(0, str(Path(__file__).resolve().parent))
+SCRIPT_DIR = Path(__file__).resolve().parent
+sys.path.insert(0, str(SCRIPT_DIR))
 
 import baostock as bs  # noqa: E402
-import consumer_event_data as ced  # noqa: E402
+
+
+# Patch the analysis module at runtime so a stock listed within the first event's
+# nominal T-90 window is estimated only over its actually observable history.
+# No pre-listing price is imputed.
+_original_path = SCRIPT_DIR / "consumer_event_data.py"
+_runtime_path = SCRIPT_DIR / "consumer_event_data_runtime.py"
+_source = _original_path.read_text(encoding="utf-8")
+_old_block = '''        market_nav = market_window / market_window.iloc[0]
+        consumer_nav = consumer_window / consumer_window.iloc[0]
+
+        for code, name in STOCKS.items():
+            stock_window = closes[code].reindex(window_dates)
+            if stock_window.isna().any():
+                raise RuntimeError(f"Missing stock prices in event window: {ev['event_id']} {code}")
+            stock_ret = stock_window.pct_change(fill_method=None)
+            stats = ols_market_model(stock_ret, market_ret)
+            stats.update(
+                {
+                    "event_id": ev["event_id"],
+                    "event_label": ev["event_label"],
+                    "peak_date": peak_date.date().isoformat(),
+                    "window_start": window_start.date().isoformat(),
+                    "window_end": window_end.date().isoformat(),
+                    "stock_code": code,
+                    "stock_name": name,
+                    "consumer_window_return": float(consumer_nav.iloc[-1] - 1.0),
+                }
+            )
+            regression_rows.append(stats)
+
+            stock_nav = stock_window / stock_window.iloc[0]
+            for rel_day, dt in enumerate(window_dates):
+                path_rows.append(
+                    {
+                        "event_id": ev["event_id"],
+                        "event_label": ev["event_label"],
+                        "peak_date": peak_date.date().isoformat(),
+                        "date": pd.Timestamp(dt).date().isoformat(),
+                        "relative_trading_day": rel_day - 90,
+                        "stock_code": code,
+                        "stock_name": name,
+                        "stock_nav": float(stock_nav.loc[dt]),
+                        "csi2000_nav": float(market_nav.loc[dt]),
+                        "consumer_nav": float(consumer_nav.loc[dt]),
+                    }
+                )
+'''
+_new_block = '''        full_market_nav = market_window / market_window.iloc[0]
+        full_consumer_nav = consumer_window / consumer_window.iloc[0]
+
+        for code, name in STOCKS.items():
+            stock_window_full = closes[code].reindex(window_dates)
+            first_valid = stock_window_full.first_valid_index()
+            if first_valid is None:
+                raise RuntimeError(f"No stock prices in event window: {ev['event_id']} {code}")
+            stock_window = stock_window_full.loc[first_valid:]
+            if stock_window.isna().any():
+                raise RuntimeError(f"Internal missing stock prices in event window: {ev['event_id']} {code}")
+            effective_dates = pd.DatetimeIndex(stock_window.index)
+            market_window_stock = market_close.reindex(effective_dates)
+            consumer_window_stock = consumer_close.reindex(effective_dates)
+            stock_ret = stock_window.pct_change(fill_method=None)
+            market_ret_stock = market_window_stock.pct_change(fill_method=None)
+            stats = ols_market_model(stock_ret, market_ret_stock)
+            missing_prelisting = int(stock_window_full.loc[:first_valid].isna().sum())
+            stats.update(
+                {
+                    "event_id": ev["event_id"],
+                    "event_label": ev["event_label"],
+                    "peak_date": peak_date.date().isoformat(),
+                    "window_start": window_start.date().isoformat(),
+                    "effective_window_start": pd.Timestamp(first_valid).date().isoformat(),
+                    "window_end": window_end.date().isoformat(),
+                    "stock_code": code,
+                    "stock_name": name,
+                    "missing_prelisting_price_points": missing_prelisting,
+                    "truncated_for_listing": bool(pd.Timestamp(first_valid) > window_start),
+                    "consumer_window_return": float(full_consumer_nav.iloc[-1] - 1.0),
+                }
+            )
+            regression_rows.append(stats)
+
+            stock_nav = stock_window / stock_window.iloc[0]
+            market_nav_stock = market_window_stock / market_window_stock.iloc[0]
+            consumer_nav_stock = consumer_window_stock / consumer_window_stock.iloc[0]
+            for dt in effective_dates:
+                path_rows.append(
+                    {
+                        "event_id": ev["event_id"],
+                        "event_label": ev["event_label"],
+                        "peak_date": peak_date.date().isoformat(),
+                        "date": pd.Timestamp(dt).date().isoformat(),
+                        "relative_trading_day": int(calendar.get_loc(dt) - peak_pos),
+                        "stock_code": code,
+                        "stock_name": name,
+                        "stock_nav": float(stock_nav.loc[dt]),
+                        "csi2000_nav": float(market_nav_stock.loc[dt]),
+                        "consumer_nav": float(consumer_nav_stock.loc[dt]),
+                    }
+                )
+'''
+if _old_block not in _source:
+    raise RuntimeError("Expected analysis block not found; refusing to apply an unsafe runtime patch")
+_source = _source.replace(_old_block, _new_block)
+_source = _source.replace("Fetching CSI Major Consumer", "Fetching Guozheng Food and Beverage")
+_source = _source.replace('("CONSUMER", "中证主要消费", consumer_close)', '("CONSUMER", "国证食品饮料", consumer_close)')
+_source = _source.replace('"consumer_index": "中证主要消费指数（000932；必要时等价行情代码399932）"', '"consumer_index": "国证食品饮料指数（399396）"')
+_runtime_path.write_text(_source, encoding="utf-8")
+_spec = importlib.util.spec_from_file_location("consumer_event_data_runtime", _runtime_path)
+if _spec is None or _spec.loader is None:
+    raise RuntimeError("Unable to load runtime analysis module")
+ced = importlib.util.module_from_spec(_spec)
+_spec.loader.exec_module(ced)
 
 
 # Study coverage and event inventory reconstructed from the prior annual food-sector review.

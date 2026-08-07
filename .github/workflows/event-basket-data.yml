@@ -1,0 +1,42 @@
+name: Event Basket Data
+
+on:
+  pull_request:
+    branches: [main]
+    paths:
+      - "scripts/fetch_event_basket_data.py"
+      - ".github/workflows/event-basket-data.yml"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  fetch-data:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@v4
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Install dependencies
+        run: python -m pip install --disable-pip-version-check --no-cache-dir pandas baostock
+
+      - name: Fetch event-basket market data
+        env:
+          OUTPUT_DIR: event_basket_outputs
+        run: python scripts/fetch_event_basket_data.py
+
+      - name: Upload event-basket data
+        uses: actions/upload-artifact@v4
+        with:
+          name: event-basket-data
+          path: event_basket_outputs/
+          if-no-files-found: error
+          retention-days: 3
+          compression-level: 6
